@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Oopa · Oopz 网页精简版
 // @namespace    https://github.com/Evilnanan/Oopa
-// @version      0.2.1
+// @version      0.2.2
 // @description  给 Oopz 网页端加上手机视图，精简广告和发现推广。
 // @match        https://web.oopz.cn/*
 // @run-at       document-start
@@ -25,14 +25,17 @@
   const reader = mode === 'mobile' ? createReaderModel() : null;
   const readerEvents = new EventTarget();
   let readerRequestOrder = 0;
+  let captureHooks;
   const readerRequests = new Map([
-    ['/area/v2/info', 'GET'],
-    ['/area/v3/info', 'GET'],
-    ['/client/v1/area/v1/detail/v1/channels', 'GET'],
-    ['/im/session/v2/messageBefore', 'GET'],
-    ['/client/v1/person/v1/personInfos', 'POST'],
-    ['/trs/subscribe/v1/list', 'GET'],
+    ['/area/v2/info', ['GET', '域信息']],
+    ['/area/v3/info', ['GET', '域信息']],
+    ['/client/v1/area/v1/detail/v1/channels', ['GET', '频道列表']],
+    ['/im/session/v2/messageBefore', ['GET', '消息记录']],
+    ['/client/v1/person/v1/personInfos', ['POST', '成员显示名']],
+    ['/trs/subscribe/v1/list', ['GET', '已加入的域']],
   ]);
+  const readerStats = new Map(['已加入的域', '域信息', '频道列表', '消息记录', '成员显示名']
+    .map((name) => [name, { seen: 0, matched: 0, applied: 0, invalid: 0, failed: 0 }]));
 
   const filters = new Map([
     ['/advertisement/v2/list', (data) => {
@@ -156,6 +159,13 @@
     #oopa-reader .oopa-channel span:first-child { color: var(--opa-accent); flex: none; }
     #oopa-reader .oopa-reader-status { display: grid; gap: 12px; margin-top: 8px; color: var(--opa-muted); }
     #oopa-reader .oopa-reader-status button { justify-self: start; color: var(--opa-ink); }
+    #oopa-reader-diagnostics { max-width: 680px; margin: 16px auto 0; color: var(--opa-muted); }
+    #oopa-reader-diagnostics summary { cursor: pointer; padding: 10px 2px; }
+    #oopa-reader-diagnostics textarea {
+      display: block; width: 100%; min-height: 8em; margin: 0 0 8px; padding: 8px;
+      font: 13px/1.4 system-ui, sans-serif; color: var(--opa-ink); background: var(--opa-panel);
+      border: 1px solid var(--opa-line); border-radius: 8px;
+    }
     #oopa-reader-messages article {
       border: 1px solid var(--opa-line); border-radius: 14px;
       background: var(--opa-panel); margin: 0 0 8px; padding: 10px 12px;
@@ -168,6 +178,7 @@
   `;
 
   installFilters();
+  if (reader) observeReaderTiming();
   if (document.head) addStyles();
   else document.addEventListener('DOMContentLoaded', addStyles, { once: true });
 
@@ -198,15 +209,58 @@
   function installFilters() {
     const xhr = XMLHttpRequest.prototype;
     const open = xhr.open;
+    const getResponse = Object.getOwnPropertyDescriptor(xhr, 'response').get;
     const responses = new WeakMap();
+    const listening = new WeakSet();
 
-    xhr.open = function (method, url, ...args) {
-      const result = Reflect.apply(open, this, [method, url, ...args]);
+    function captureXhrResponse() {
+      const entry = responses.get(this);
+      const operation = entry?.operation;
+      if (!operation?.stats || entry.observed || this.readyState !== XMLHttpRequest.DONE) return;
+      entry.observed = true;
+      if (this.status < 200 || this.status >= 300) {
+        operation.stats.failed += 1;
+        return;
+      }
+      try {
+        if (!matchesReaderScope(operation, this.responseURL)) {
+          operation.stats.failed += 1;
+          return;
+        }
+        const body = Reflect.apply(getResponse, this, []);
+        if (body instanceof Blob) {
+          body.text().then((value) => processPayload(JSON.parse(value), operation))
+            .catch(() => { operation.stats.failed += 1; });
+        } else if (body instanceof ArrayBuffer) {
+          processPayload(JSON.parse(new TextDecoder().decode(body)), operation);
+        } else {
+          processPayload(typeof body === 'string' ? JSON.parse(body) : body, operation);
+        }
+      } catch {
+        operation.stats.failed += 1;
+      }
+    }
+
+    const wrappedOpen = function (method, url, ...args) {
       const operation = operationFor(url, method);
+      const previous = responses.get(this);
       if (operation) responses.set(this, { operation });
       else responses.delete(this);
-      return result;
+      try {
+        if (operation?.stats && !listening.has(this)) {
+          this.addEventListener('readystatechange', captureXhrResponse, true);
+          this.addEventListener('load', captureXhrResponse);
+          listening.add(this);
+        }
+        return Reflect.apply(open, this, [method, url, ...args]);
+      } catch (error) {
+        if (previous) responses.set(this, previous);
+        else responses.delete(this);
+        if (operation?.stats) operation.stats.failed += 1;
+        throw error;
+      }
     };
+    xhr.open = wrappedOpen;
 
     for (const property of ['response', 'responseText']) {
       const descriptor = Object.getOwnPropertyDescriptor(xhr, property);
@@ -215,7 +269,8 @@
         get() {
           const original = Reflect.apply(descriptor.get, this, []);
           const entry = responses.get(this);
-          if (!entry || this.readyState !== XMLHttpRequest.DONE || this.status < 200 || this.status >= 300) {
+          if (!entry?.operation.filter || this.readyState !== XMLHttpRequest.DONE ||
+              this.status < 200 || this.status >= 300) {
             return original;
           }
           if (Object.hasOwn(entry, 'result')) return entry.result;
@@ -239,19 +294,34 @@
     }
 
     const fetch = window.fetch;
-    window.fetch = async function (input, options) {
-      const operation = operationFor(input instanceof Request ? input.url : input,
+    const wrappedFetch = async function (input, options) {
+      const operation = operationFor(typeof input?.url === 'string' ? input.url : input,
         options?.method ?? input?.method ?? 'GET');
-      const response = await Reflect.apply(fetch, this, arguments);
-      if (!operation || !response.ok) return response;
+      let response;
+      try {
+        response = await Reflect.apply(fetch, this, arguments);
+      } catch (error) {
+        if (operation?.stats) operation.stats.failed += 1;
+        throw error;
+      }
+      if (!operation) return response;
 
-      if (!operation.filter) {
+      if (operation.stats) {
         try {
-          response.clone().json().then((payload) => processPayload(payload, operation)).catch(() => {});
-        } catch { /* The original response remains available to Oopz. */ }
+          if (response.ok && matchesReaderScope(operation, response.url)) {
+            // The client can abort the Fetch once it finishes reading its body.
+            // Finish our copy before letting the client consume the original.
+            processPayload(await response.clone().json(), operation);
+          } else {
+            operation.stats.failed += 1;
+          }
+        } catch {
+          operation.stats.failed += 1;
+        }
         return response;
       }
 
+      if (!response.ok) return response;
       try {
         const filtered = processPayload(await response.clone().json(), operation);
         if (!filtered) return response;
@@ -271,16 +341,23 @@
         return response;
       }
     };
+    window.fetch = wrappedFetch;
+    captureHooks = { fetch: wrappedFetch, open: wrappedOpen };
   }
 
   function operationFor(input, method) {
     try {
       const url = new URL(input, location.href);
-      if (url.protocol === 'https:' && /^gateway(?:1|2|-n|-web1)?\.oopz\.cn$/.test(url.host)) {
+      if (isGateway(url)) {
         const verb = String(method).toUpperCase();
         const filter = verb === 'GET' ? filters.get(url.pathname) : undefined;
-        const observe = reader && readerRequests.get(url.pathname) === verb;
-        if (filter || observe) return { url, filter, order: observe ? ++readerRequestOrder : 0 };
+        const [readerVerb, kind] = readerRequests.get(url.pathname) ?? [];
+        if (reader && readerVerb === verb) {
+          const stats = readerStats.get(kind);
+          stats.matched += 1;
+          return { url, stats, order: ++readerRequestOrder };
+        }
+        if (filter) return { filter };
       }
     } catch {
       // The browser handles invalid URLs for the original request.
@@ -288,10 +365,39 @@
     return undefined;
   }
 
-  function processPayload(payload, { url, filter, order }) {
-    if (payload?.status !== true || !payload.data) return undefined;
-    if (order && reader.consume(url, payload, order)) readerEvents.dispatchEvent(new Event('change'));
-    if (filter?.(payload.data)) return payload;
+  function isGateway(url) {
+    return url.protocol === 'https:' && /^gateway(?:1|2|-n|-web1)?\.oopz\.cn$/.test(url.host);
+  }
+
+  function matchesReaderScope({ url }, responseURL) {
+    if (!responseURL || responseURL === url.href) return true;
+    const resolved = new URL(responseURL);
+    return isGateway(resolved) && resolved.pathname === url.pathname &&
+      ['area', 'channel', 'messageId'].every((key) => resolved.searchParams.get(key) === url.searchParams.get(key));
+  }
+
+  function observeReaderTiming() {
+    try {
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          const url = new URL(entry.name, location.href);
+          if (url.protocol !== 'https:' || !url.hostname.endsWith('.oopz.cn')) continue;
+          const route = readerRequests.get(url.pathname);
+          if (route) readerStats.get(route[1]).seen += 1;
+        }
+      }).observe({ type: 'resource', buffered: true });
+    } catch { /* Resource timing is supplementary. */ }
+  }
+
+  function processPayload(payload, { url, filter, order, stats }) {
+    const valid = payload?.status === true && payload.data != null;
+    if (stats) {
+      if (valid && reader.consume(url, payload, order)) {
+        stats.applied += 1;
+        readerEvents.dispatchEvent(new Event('change'));
+      } else stats.invalid += 1;
+    }
+    if (valid && filter?.(payload.data)) return payload;
     return undefined;
   }
 
@@ -520,6 +626,12 @@
           <div id="oopa-reader-channel-list"></div>
         </section>
         <section id="oopa-reader-messages" hidden></section>
+        <details id="oopa-reader-diagnostics" hidden>
+          <summary>查看诊断</summary>
+          <textarea readonly aria-label="Oopa 诊断摘要"></textarea>
+          <button type="button">复制诊断</button>
+          <p role="status"></p>
+        </details>
       </main>
       <nav aria-label="Oopa 移动导航">
         <button type="button" data-reader-tab="channels" aria-pressed="true">频道</button>
@@ -534,6 +646,9 @@
     const channelList = element.querySelector('#oopa-reader-channel-list');
     const areaSelect = element.querySelector('#oopa-reader-area');
     const messages = element.querySelector('#oopa-reader-messages');
+    const diagnostics = element.querySelector('#oopa-reader-diagnostics');
+    const diagnosticText = diagnostics.querySelector('textarea');
+    const diagnosticStatus = diagnostics.querySelector('[role="status"]');
     const tabs = [...element.querySelectorAll('[data-reader-tab]')];
     const timeFormat = new Intl.DateTimeFormat('zh-CN', {
       month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -544,6 +659,34 @@
     let followNative = true;
     let renderedHistory;
     let scheduled = 0;
+
+    function renderDiagnostics() {
+      const fetchActive = window.fetch === captureHooks?.fetch ? '在位' : '已变更';
+      const xhrActive = XMLHttpRequest.prototype.open === captureHooks?.open ? '在位' : '已变更';
+      diagnosticText.value = [
+        'Oopa 0.2.2 · 新版',
+        `捕获入口 Fetch ${fetchActive}，XHR ${xhrActive}`,
+        `已读取 ${reader.areas.size} 个域的数据，${reader.histories.size} 个频道的记录`,
+        '浏览器请求 / 捕获 / 已读 / 结构不符 / 失败',
+        ...Array.from(readerStats, ([name, stats]) =>
+          `${name} ${stats.seen} / ${stats.matched} / ${stats.applied} / ${stats.invalid} / ${stats.failed}`),
+      ].join('\n');
+    }
+
+    diagnostics.addEventListener('toggle', () => {
+      if (diagnostics.open) renderDiagnostics();
+    });
+    diagnostics.querySelector('button').addEventListener('click', async () => {
+      renderDiagnostics();
+      try {
+        await navigator.clipboard.writeText(diagnosticText.value);
+        diagnosticStatus.textContent = '已复制';
+      } catch {
+        diagnosticText.focus();
+        diagnosticText.select();
+        diagnosticStatus.textContent = '可长按上方摘要复制';
+      }
+    });
 
     nativeButton.addEventListener('click', () => {
       const currentChat = panel === 'messages' && areaId === reader.activeAreaId &&
@@ -709,6 +852,8 @@
       caption.hidden = !context;
       channels.hidden = reading;
       messages.hidden = !reading;
+      diagnostics.hidden = reading ? Boolean(history) || channel?.type === 'VOICE' : Boolean(area?.groups?.length);
+      if (diagnostics.open && !diagnostics.hidden) renderDiagnostics();
       for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.readerTab === panel));
       if (reading) renderMessages(channel, history);
       else {
