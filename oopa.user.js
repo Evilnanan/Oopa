@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Oopa · Oopz 网页精简版
 // @namespace    https://github.com/Evilnanan/Oopa
-// @version      0.1.1
+// @version      0.2.0
 // @description  给 Oopz 网页端加上手机视图，精简广告和发现推广。
 // @match        https://web.oopz.cn/*
 // @run-at       document-start
@@ -15,11 +15,22 @@
 (() => {
   'use strict';
 
-  if (new URLSearchParams(location.search).get('oopa') === 'off') {
+  const mode = new URLSearchParams(location.search).get('oopa');
+  if (mode === 'off') {
     if (document.body) addResumeButton();
     else document.addEventListener('DOMContentLoaded', addResumeButton, { once: true });
     return;
   }
+
+  const reader = mode === 'mobile' ? createReaderModel() : null;
+  const readerEvents = new EventTarget();
+  let readerRequestOrder = 0;
+  const readerRequests = new Map([
+    ['/area/v3/info', 'GET'],
+    ['/client/v1/area/v1/detail/v1/channels', 'GET'],
+    ['/im/session/v2/messageBefore', 'GET'],
+    ['/client/v1/person/v1/personInfos', 'POST'],
+  ]);
 
   const filters = new Map([
     ['/advertisement/v2/list', (data) => {
@@ -70,7 +81,7 @@
       color: #edf0f6;
       z-index: 1;
     }
-    #oopa-mobile[hidden], #oopa-position[hidden] { display: none; }
+    #oopa-mobile[hidden], #oopa-position[hidden], #oopa-position [hidden] { display: none; }
     #oopa-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
     #oopa-host { position: absolute; top: 0; left: 0; transform-origin: 0 0; overflow: hidden; }
     #oopa-controls {
@@ -97,6 +108,61 @@
     #oopa-position label { white-space: nowrap; }
     #oopa-position input { flex: 1; min-width: 0; min-height: 44px; accent-color: #8ebaff; }
     #oopa-position a { display: grid; place-items: center; }
+    #oopa-reader {
+      --opa-bg: #141820; --opa-panel: #1e2530; --opa-line: #343e50;
+      --opa-ink: #f2f5fb; --opa-muted: #bbc7d9; --opa-accent: #a4c5ff;
+      position: absolute; inset: env(safe-area-inset-top) 0 0;
+      display: flex; flex-direction: column; z-index: 1; color: var(--opa-ink);
+      background: var(--opa-bg); font: 16px/1.5 system-ui, sans-serif;
+    }
+    #oopa-reader [hidden], #oopa-reader[hidden], #oopa-tabs [hidden] { display: none; }
+    #oopa-reader * { box-sizing: border-box; }
+    #oopa-reader button, #oopa-reader select {
+      font: inherit; color: inherit; cursor: pointer; touch-action: manipulation;
+      min-height: 44px; border: 1px solid var(--opa-line); border-radius: 12px;
+      background: var(--opa-panel);
+    }
+    #oopa-reader button { padding: 8px 12px; }
+    #oopa-reader :focus-visible { outline: 2px solid var(--opa-accent); outline-offset: -2px; }
+    #oopa-reader header, #oopa-reader nav {
+      display: flex; align-items: center; gap: 12px; flex: none;
+      padding: 12px max(16px, env(safe-area-inset-right)) 12px max(16px, env(safe-area-inset-left));
+      border-bottom: 1px solid var(--opa-line);
+    }
+    #oopa-reader header > div { flex: 1; min-width: 0; }
+    #oopa-reader header button { flex: none; font-size: 14px; }
+    #oopa-reader h1 { margin: 0; font-size: 24px; line-height: 1.25; overflow-wrap: anywhere; }
+    #oopa-reader p { margin: 0; overflow-wrap: anywhere; }
+    #oopa-reader-caption { color: var(--opa-muted); font-size: 13px; }
+    #oopa-reader main {
+      flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; touch-action: pan-y;
+      padding: 16px; scrollbar-color: var(--opa-line) var(--opa-bg);
+    }
+    #oopa-reader main > section { max-width: 680px; margin: auto; }
+    #oopa-reader nav {
+      border-top: 1px solid var(--opa-line); border-bottom: 0;
+      padding-bottom: calc(8px + env(safe-area-inset-bottom));
+    }
+    #oopa-reader nav button { flex: 1; }
+    #oopa-reader nav button[aria-pressed="true"] { color: var(--opa-accent); background: #263953; }
+    #oopa-reader-area { max-width: 100%; padding: 6px 10px; margin-bottom: 12px; }
+    #oopa-reader h2 { margin: 16px 0 6px; color: var(--opa-muted); font-size: 14px; font-weight: 600; }
+    #oopa-reader .oopa-channel {
+      display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px;
+      text-align: left; overflow-wrap: anywhere; margin-bottom: 6px;
+    }
+    #oopa-reader .oopa-channel span:first-child { color: var(--opa-accent); flex: none; }
+    #oopa-reader .oopa-reader-status { display: grid; gap: 12px; margin-top: 8px; color: var(--opa-muted); }
+    #oopa-reader .oopa-reader-status button { justify-self: start; color: var(--opa-ink); }
+    #oopa-reader-messages article {
+      border: 1px solid var(--opa-line); border-radius: 14px;
+      background: var(--opa-panel); margin: 0 0 8px; padding: 10px 12px;
+    }
+    #oopa-reader-messages article > div { display: flex; align-items: baseline; gap: 8px; margin-bottom: 3px; }
+    #oopa-reader-messages strong { min-width: 0; overflow-wrap: anywhere; font-size: 14px; color: var(--opa-accent); }
+    #oopa-reader-messages article p { white-space: pre-wrap; }
+    #oopa-reader-messages time { flex: none; font-size: 12px; color: var(--opa-muted); }
+    #oopa-reader-messages article p { white-space: pre-wrap; }
   `;
 
   installFilters();
@@ -112,7 +178,7 @@
       loader.load = function (options, ...args) {
         loader.load = load;
         const narrow = matchMedia('(max-width: 760px), (max-width: 1000px) and (pointer: coarse)').matches;
-        if (!narrow || !options?.config ||
+        if ((!narrow && !reader) || !options?.config ||
             options.config.hostElement || options.config.multiViewEnabled) {
           return Reflect.apply(load, this, [options, ...args]);
         }
@@ -134,8 +200,8 @@
 
     xhr.open = function (method, url, ...args) {
       const result = Reflect.apply(open, this, [method, url, ...args]);
-      const filter = filterFor(url, method);
-      if (filter) responses.set(this, { filter });
+      const operation = operationFor(url, method);
+      if (operation) responses.set(this, { operation });
       else responses.delete(this);
       return result;
     };
@@ -154,13 +220,13 @@
 
           try {
             if (typeof original === 'string') {
-              const filtered = filterPayload(JSON.parse(original), entry.filter);
+              const filtered = processPayload(JSON.parse(original), entry.operation);
               entry.result = filtered ? JSON.stringify(filtered) : original;
             } else if (original instanceof ArrayBuffer) {
-              const filtered = filterPayload(JSON.parse(new TextDecoder().decode(original)), entry.filter);
+              const filtered = processPayload(JSON.parse(new TextDecoder().decode(original)), entry.operation);
               entry.result = filtered ? new TextEncoder().encode(JSON.stringify(filtered)).buffer : original;
             } else if (this.responseType === 'json') {
-              entry.result = filterPayload(original, entry.filter) ?? original;
+              entry.result = processPayload(original, entry.operation) ?? original;
             }
           } catch {
             entry.result = original;
@@ -172,12 +238,20 @@
 
     const fetch = window.fetch;
     window.fetch = async function (input, options) {
-      const filter = filterFor(input instanceof Request ? input.url : input, options?.method ?? input?.method ?? 'GET');
+      const operation = operationFor(input instanceof Request ? input.url : input,
+        options?.method ?? input?.method ?? 'GET');
       const response = await Reflect.apply(fetch, this, arguments);
-      if (!filter || !response.ok) return response;
+      if (!operation || !response.ok) return response;
+
+      if (!operation.filter) {
+        try {
+          response.clone().json().then((payload) => processPayload(payload, operation)).catch(() => {});
+        } catch { /* The original response remains available to Oopz. */ }
+        return response;
+      }
 
       try {
-        const filtered = filterPayload(await response.clone().json(), filter);
+        const filtered = processPayload(await response.clone().json(), operation);
         if (!filtered) return response;
         const headers = new Headers(response.headers);
         headers.delete('content-length');
@@ -197,12 +271,14 @@
     };
   }
 
-  function filterFor(input, method) {
-    if (String(method).toUpperCase() !== 'GET') return undefined;
+  function operationFor(input, method) {
     try {
       const url = new URL(input, location.href);
       if (url.protocol === 'https:' && /^gateway(?:1|2|-n)?\.oopz\.cn$/.test(url.host)) {
-        return filters.get(url.pathname);
+        const verb = String(method).toUpperCase();
+        const filter = verb === 'GET' ? filters.get(url.pathname) : undefined;
+        const observe = reader && readerRequests.get(url.pathname) === verb;
+        if (filter || observe) return { url, filter, order: observe ? ++readerRequestOrder : 0 };
       }
     } catch {
       // The browser handles invalid URLs for the original request.
@@ -210,8 +286,10 @@
     return undefined;
   }
 
-  function filterPayload(payload, filter) {
-    if (payload?.status === true && payload.data && filter(payload.data)) return payload;
+  function processPayload(payload, { url, filter, order }) {
+    if (payload?.status !== true || !payload.data) return undefined;
+    if (order && reader.consume(url, payload, order)) readerEvents.dispatchEvent(new Event('change'));
+    if (filter?.(payload.data)) return payload;
     return undefined;
   }
 
@@ -274,6 +352,334 @@
     });
   }
 
+  function createReaderModel() {
+    const areas = new Map();
+    const histories = new Map();
+    const people = new Map();
+    let activeAreaId;
+    let activeChannelId;
+    let activeOrder = 0;
+    let clearedAt = 0;
+
+    const validId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 128;
+    const display = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
+
+    function remember(map, key, value, limit) {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > limit) map.delete(map.keys().next().value);
+    }
+
+    function activate(areaId, channelId, order) {
+      if (order < activeOrder) return;
+      activeChannelId = channelId || (activeAreaId === areaId ? activeChannelId : undefined);
+      activeAreaId = areaId;
+      activeOrder = order;
+    }
+
+    function timestamp(value) {
+      if (typeof value !== 'string' || !/^\d{10,16}$/.test(value)) return null;
+      const time = Number(value);
+      if (time >= 100_000_000_000_000) return Math.floor(time / 1_000);
+      return time >= 1_000_000_000_000 ? time : time * 1_000;
+    }
+
+    function consume(url, { data }, order) {
+      if (order <= clearedAt) return false;
+      const areaId = url.searchParams.get('area');
+      switch (url.pathname) {
+        case '/area/v3/info': {
+          if (!validId(data.id) || areaId !== data.id) return false;
+          const existing = areas.get(areaId);
+          remember(areas, areaId, { name: display(data.name, 256), groups: existing?.groups ?? [] }, 24);
+          activate(areaId, undefined, order);
+          return true;
+        }
+        case '/client/v1/area/v1/detail/v1/channels': {
+          if (!validId(areaId) || !Array.isArray(data)) return false;
+          const groups = [];
+          const seen = new Set();
+          for (const group of data) {
+            if (group?.area !== areaId || !Array.isArray(group.channels)) continue;
+            const channels = [];
+            for (const channel of group.channels) {
+              if (!validId(channel?.id) || channel.areaId !== areaId || seen.has(channel.id)) continue;
+              if (channel.groupId && group.id && channel.groupId !== group.id) continue;
+              const name = display(channel.name, 256);
+              if (!name) continue;
+              seen.add(channel.id);
+              channels.push({ id: channel.id, name, type: channel.type });
+            }
+            if (channels.length) groups.push({ name: display(group.name, 256), channels });
+          }
+          const existing = areas.get(areaId);
+          remember(areas, areaId, { name: existing?.name ?? '', groups }, 24);
+          if (!activeAreaId) activate(areaId, undefined, order);
+          return true;
+        }
+        case '/im/session/v2/messageBefore': {
+          const channelId = url.searchParams.get('channel');
+          if (!validId(areaId) || !validId(channelId) || !Array.isArray(data.messages)) return false;
+          const previous = histories.get(channelId);
+          if (previous && previous.areaId !== areaId) return false;
+          const messages = new Map(previous?.messages.map((message) => [message.id, message]));
+          for (const item of data.messages) {
+            // Oopz scopes history by the request; records can omit their area
+            // and channel. The view also checks the loaded channel list.
+            if (!validId(item?.messageId) || item.messageId === '0') continue;
+            if (item.recall === true) {
+              messages.delete(item.messageId);
+              continue;
+            }
+            messages.set(item.messageId, {
+              id: item.messageId,
+              personId: item.person,
+              text: item.type === 'TEXT' ? display(item.text, 12_000) : '',
+              timestamp: timestamp(item.timestamp),
+            });
+          }
+          const latest = [...messages.values()]
+            .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0)).slice(-150);
+          remember(histories, channelId, { areaId, messages: latest }, 24);
+          if (!url.searchParams.get('messageId')) activate(areaId, channelId, order);
+          return true;
+        }
+        case '/client/v1/person/v1/personInfos': {
+          if (!Array.isArray(data)) return false;
+          for (const person of data) {
+            if (validId(person?.uid) && typeof person.name === 'string' && person.name) {
+              remember(people, person.uid, display(person.name, 256), 1024);
+            }
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+
+    return {
+      areas,
+      histories,
+      people,
+      consume,
+      get activeAreaId() { return activeAreaId; },
+      get activeChannelId() { return activeChannelId; },
+      clear(order) {
+        areas.clear();
+        histories.clear();
+        people.clear();
+        activeAreaId = undefined;
+        activeChannelId = undefined;
+        activeOrder = clearedAt = order;
+      },
+    };
+  }
+
+  function createReaderView(openNative) {
+    const element = document.createElement('div');
+    element.id = 'oopa-reader';
+    element.hidden = true;
+    element.innerHTML = `
+      <header>
+        <div><p id="oopa-reader-caption" hidden></p><h1 id="oopa-reader-title">频道</h1></div>
+        <button type="button" id="oopa-reader-native">打开 Oopz</button>
+      </header>
+      <main aria-labelledby="oopa-reader-title">
+        <section id="oopa-reader-channels">
+          <select id="oopa-reader-area" aria-label="选择最近打开的域" hidden></select>
+          <div id="oopa-reader-channel-list"></div>
+        </section>
+        <section id="oopa-reader-messages" hidden></section>
+      </main>
+      <nav aria-label="Oopa 移动导航">
+        <button type="button" data-reader-tab="channels" aria-pressed="true">频道</button>
+        <button type="button" data-reader-tab="messages" aria-pressed="false">消息</button>
+      </nav>`;
+
+    const title = element.querySelector('#oopa-reader-title');
+    const caption = element.querySelector('#oopa-reader-caption');
+    const nativeButton = element.querySelector('#oopa-reader-native');
+    const scroll = element.querySelector('main');
+    const channels = element.querySelector('#oopa-reader-channels');
+    const channelList = element.querySelector('#oopa-reader-channel-list');
+    const areaSelect = element.querySelector('#oopa-reader-area');
+    const messages = element.querySelector('#oopa-reader-messages');
+    const tabs = [...element.querySelectorAll('[data-reader-tab]')];
+    const timeFormat = new Intl.DateTimeFormat('zh-CN', {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
+    let areaId;
+    let channelId;
+    let panel = 'channels';
+    let renderedHistory;
+    let scheduled = 0;
+
+    nativeButton.addEventListener('click', () => {
+      const currentChat = panel === 'messages' && channelId && channelId === reader.activeChannelId;
+      openNative(!reader.activeAreaId || currentChat ? 'content' : 'list');
+    });
+    areaSelect.addEventListener('change', () => {
+      areaId = areaSelect.value;
+      channelId = undefined;
+      render();
+    });
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        panel = tab.dataset.readerTab;
+        if (panel === 'messages' && !channelId && areaId === reader.activeAreaId) {
+          channelId = reader.activeChannelId;
+        }
+        render();
+      });
+    }
+
+    function status(target, label, action, nativeView) {
+      const block = document.createElement('div');
+      block.className = 'oopa-reader-status';
+      const message = document.createElement('p');
+      message.textContent = label;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = action;
+      button.addEventListener('click', () => openNative(nativeView));
+      block.append(message, button);
+      target.append(block);
+    }
+
+    function renderChannels(area) {
+      areaSelect.hidden = reader.areas.size < 2;
+      areaSelect.replaceChildren();
+      for (const [id, available] of reader.areas) {
+        areaSelect.add(new Option(available.name || '域', id, false, id === areaId));
+      }
+      channelList.replaceChildren();
+
+      if (!area?.groups?.length) {
+        status(channelList, '在 Oopz 打开任意域，频道就会显示在这里。', '打开 Oopz 域列表', 'list');
+        return;
+      }
+      for (const group of area.groups) {
+        if (group.name) {
+          const title = document.createElement('h2');
+          title.textContent = group.name;
+          channelList.append(title);
+        }
+        for (const channel of group.channels) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'oopa-channel';
+          const symbol = document.createElement('span');
+          symbol.setAttribute('aria-hidden', 'true');
+          symbol.textContent = channel.type === 'VOICE' ? '♪' : '#';
+          const label = document.createElement('span');
+          label.textContent = channel.name;
+          button.append(symbol, label);
+          button.addEventListener('click', () => {
+            channelId = channel.id;
+            panel = 'messages';
+            render();
+          });
+          channelList.append(button);
+        }
+      }
+    }
+
+    function renderMessages(channel) {
+      const history = reader.histories.get(channelId);
+      const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 48;
+      const jumpToLatest = renderedHistory !== channelId || nearBottom;
+      renderedHistory = channelId;
+      messages.replaceChildren();
+
+      if (channel?.type === 'VOICE') {
+        status(messages, '打开 Oopz 的频道列表，即可进入这个语音频道。', '去 Oopz 加入语音', 'list');
+        return;
+      }
+      if (!channel || !history || history.areaId !== areaId) {
+        status(messages, '在 Oopz 打开文字频道后，这里会显示它加载的消息。', '去 Oopz 选择频道', 'list');
+        return;
+      }
+      if (!history.messages.length) {
+        status(messages, 'Oopz 这次加载的记录里没有消息。', '查看 Oopz 频道', 'content');
+        return;
+      }
+
+      for (const message of history.messages) {
+        const article = document.createElement('article');
+        const meta = document.createElement('div');
+        const sender = document.createElement('strong');
+        sender.textContent = reader.people.get(message.personId) || '频道成员';
+        meta.append(sender);
+        if (message.timestamp !== null) {
+          const time = document.createElement('time');
+          time.dateTime = new Date(message.timestamp).toISOString();
+          time.textContent = timeFormat.format(message.timestamp);
+          meta.append(time);
+        }
+        const text = document.createElement('p');
+        text.textContent = message.text || '请在 Oopz 查看这条消息。';
+        article.append(meta, text);
+        messages.append(article);
+      }
+      if (jumpToLatest) scroll.scrollTop = scroll.scrollHeight;
+    }
+
+    function render() {
+      if (element.hidden) return;
+      areaId = reader.areas.has(areaId) ? areaId : reader.activeAreaId;
+      const area = reader.areas.get(areaId);
+      const channel = area?.groups?.flatMap((group) => group.channels).find((item) => item.id === channelId);
+      const reading = panel === 'messages';
+      title.textContent = reading ? (channel?.name || '消息') : '频道';
+      const loaded = reading && channel && reader.histories.get(channelId)?.areaId === areaId;
+      const context = [area?.name, loaded ? '已加载的消息' : '']
+        .filter(Boolean).join(' · ');
+      caption.textContent = context;
+      caption.hidden = !context;
+      channels.hidden = reading;
+      messages.hidden = !reading;
+      for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.readerTab === panel));
+      if (reading) renderMessages(channel);
+      else {
+        renderedHistory = undefined;
+        renderChannels(area);
+      }
+    }
+
+    function scheduleRender() {
+      if (element.hidden || scheduled) return;
+      scheduled = requestAnimationFrame(() => {
+        scheduled = 0;
+        render();
+      });
+    }
+    readerEvents.addEventListener('change', scheduleRender);
+
+    return {
+      element,
+      show() {
+        areaId = reader.activeAreaId;
+        channelId = reader.activeChannelId;
+        panel = channelId ? 'messages' : 'channels';
+        element.hidden = false;
+        render();
+      },
+      clear() {
+        element.hidden = true;
+        areaSelect.replaceChildren();
+        channelList.replaceChildren();
+        messages.replaceChildren();
+        caption.textContent = '';
+        title.textContent = '频道';
+      },
+      dispose() {
+        readerEvents.removeEventListener('change', scheduleRender);
+        cancelAnimationFrame(scheduled);
+      },
+    };
+  }
+
   function createMobileView() {
     addStyles();
     const mobile = document.createElement('div');
@@ -285,6 +691,7 @@
         <div id="oopa-position" hidden>
           <label for="oopa-pan">横向位置</label>
           <input id="oopa-pan" type="range" min="0" value="0">
+          <a id="oopa-preview" ${reader ? 'hidden' : ''}>新版</a>
           <a id="oopa-original">原版</a>
         </div>
         <div id="oopa-tabs">
@@ -293,14 +700,17 @@
           <button type="button" data-view="right" aria-pressed="false">右侧</button>
           <button type="button" data-view="overview" aria-pressed="false">全览</button>
           <button type="button" id="oopa-more" aria-expanded="false" aria-controls="oopa-position">调整</button>
+          <button type="button" id="oopa-reader-return" hidden>新版</button>
         </div>
       </nav>`;
     document.body.append(mobile);
 
     const stage = mobile.querySelector('#oopa-stage');
     const host = mobile.querySelector('#oopa-host');
+    const controls = mobile.querySelector('#oopa-controls');
     const position = mobile.querySelector('#oopa-position');
     const pan = mobile.querySelector('#oopa-pan');
+    const preview = mobile.querySelector('#oopa-preview');
     const original = mobile.querySelector('#oopa-original');
     const more = mobile.querySelector('#oopa-more');
     const tabs = [...mobile.querySelectorAll('[data-view]')];
@@ -318,6 +728,26 @@
     const viewport = document.querySelector('meta[name="viewport"]');
     if (viewport) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover';
 
+    const readingView = reader ? createReaderView((nativeView) => {
+      readingView.element.hidden = true;
+      stage.inert = false;
+      controls.inert = false;
+      selected = login ? 'content' : nativeView;
+      layout();
+    }) : null;
+    if (readingView) {
+      mobile.append(readingView.element);
+      const returnButton = mobile.querySelector('#oopa-reader-return');
+      returnButton.hidden = false;
+      const showReader = () => {
+        stage.inert = true;
+        controls.inert = true;
+        readingView.show();
+      };
+      returnButton.addEventListener('click', showReader);
+      if (!login) showReader();
+    }
+
     for (const tab of tabs) {
       tab.addEventListener('click', () => {
         selected = tab.dataset.view;
@@ -334,21 +764,31 @@
       offset = pan.valueAsNumber;
       layout();
     });
-    const setOriginalLink = () => {
+    const updateModeLinks = () => {
       const url = new URL(location.href);
       url.searchParams.set('oopa', 'off');
       original.href = url.href;
+      url.searchParams.set('oopa', 'mobile');
+      preview.href = url.href;
     };
     const onRouteChange = () => {
       const current = isLogin();
       if (current === login) return;
       login = current;
+      if (login && readingView) {
+        reader.clear(readerRequestOrder);
+        readingView.clear();
+        stage.inert = false;
+        controls.inert = false;
+      }
       selected = 'content';
       layout();
     };
-    original.addEventListener('focus', setOriginalLink);
-    original.addEventListener('pointerdown', setOriginalLink);
-    setOriginalLink();
+    for (const link of [original, preview]) {
+      link.addEventListener('focus', updateModeLinks);
+      link.addEventListener('pointerdown', updateModeLinks);
+    }
+    updateModeLinks();
 
     function layout() {
       if (visualViewport && visualViewport.scale === 1) {
@@ -408,6 +848,7 @@
     return {
       host,
       dispose() {
+        readingView?.dispose();
         showWhenReady.disconnect();
         window.removeEventListener('resize', scheduleLayout);
         window.removeEventListener('hashchange', onRouteChange);
