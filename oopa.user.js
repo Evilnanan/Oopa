@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Oopa · Oopz 网页精简版
 // @namespace    https://github.com/Evilnanan/Oopa
-// @version      0.2.0
+// @version      0.2.1
 // @description  给 Oopz 网页端加上手机视图，精简广告和发现推广。
 // @match        https://web.oopz.cn/*
 // @run-at       document-start
@@ -26,10 +26,12 @@
   const readerEvents = new EventTarget();
   let readerRequestOrder = 0;
   const readerRequests = new Map([
+    ['/area/v2/info', 'GET'],
     ['/area/v3/info', 'GET'],
     ['/client/v1/area/v1/detail/v1/channels', 'GET'],
     ['/im/session/v2/messageBefore', 'GET'],
     ['/client/v1/person/v1/personInfos', 'POST'],
+    ['/trs/subscribe/v1/list', 'GET'],
   ]);
 
   const filters = new Map([
@@ -274,7 +276,7 @@
   function operationFor(input, method) {
     try {
       const url = new URL(input, location.href);
-      if (url.protocol === 'https:' && /^gateway(?:1|2|-n)?\.oopz\.cn$/.test(url.host)) {
+      if (url.protocol === 'https:' && /^gateway(?:1|2|-n|-web1)?\.oopz\.cn$/.test(url.host)) {
         const verb = String(method).toUpperCase();
         const filter = verb === 'GET' ? filters.get(url.pathname) : undefined;
         const observe = reader && readerRequests.get(url.pathname) === verb;
@@ -354,12 +356,14 @@
 
   function createReaderModel() {
     const areas = new Map();
+    const subscriptions = new Map();
     const histories = new Map();
     const people = new Map();
     let activeAreaId;
     let activeChannelId;
     let activeOrder = 0;
     let clearedAt = 0;
+    let subscriptionOrder = 0;
 
     const validId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 128;
     const display = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
@@ -388,33 +392,54 @@
       if (order <= clearedAt) return false;
       const areaId = url.searchParams.get('area');
       switch (url.pathname) {
+        case '/trs/subscribe/v1/list': {
+          if (!Array.isArray(data) || order < subscriptionOrder) return false;
+          subscriptions.clear();
+          subscriptionOrder = order;
+          for (const item of data) {
+            if (!validId(item?.id) || (item.itemType && String(item.itemType).toUpperCase() !== 'AREA')) continue;
+            const name = display(item.name, 256);
+            if (name) subscriptions.set(item.id, name);
+          }
+          return true;
+        }
+        case '/area/v2/info':
         case '/area/v3/info': {
           if (!validId(data.id) || areaId !== data.id) return false;
           const existing = areas.get(areaId);
-          remember(areas, areaId, { name: display(data.name, 256), groups: existing?.groups ?? [] }, 24);
-          activate(areaId, undefined, order);
+          if (existing?.nameOrder > order) return false;
+          const name = display(data.name, 256) || existing?.name;
+          remember(areas, areaId, { ...existing, name, nameOrder: order }, 24);
+          if (!activeAreaId) activeAreaId = areaId;
           return true;
         }
         case '/client/v1/area/v1/detail/v1/channels': {
           if (!validId(areaId) || !Array.isArray(data)) return false;
+          const existing = areas.get(areaId);
+          if (existing?.groupsOrder > order) return false;
           const groups = [];
           const seen = new Set();
+          let valid = data.length === 0;
           for (const group of data) {
-            if (group?.area !== areaId || !Array.isArray(group.channels)) continue;
+            if (!Array.isArray(group?.channels) || (group.area && group.area !== areaId)) continue;
             const channels = [];
             for (const channel of group.channels) {
-              if (!validId(channel?.id) || channel.areaId !== areaId || seen.has(channel.id)) continue;
-              if (channel.groupId && group.id && channel.groupId !== group.id) continue;
+              if (!validId(channel?.id) || seen.has(channel.id)) continue;
+              const channelArea = channel.areaId || channel.area;
+              const channelGroup = channel.groupId || channel.parentId;
+              if (channelArea && channelArea !== areaId) continue;
+              if (channelGroup && group.id && channelGroup !== group.id) continue;
               const name = display(channel.name, 256);
               if (!name) continue;
               seen.add(channel.id);
               channels.push({ id: channel.id, name, type: channel.type });
             }
+            if (!group.channels.length || channels.length) valid = true;
             if (channels.length) groups.push({ name: display(group.name, 256), channels });
           }
-          const existing = areas.get(areaId);
-          remember(areas, areaId, { name: existing?.name ?? '', groups }, 24);
-          if (!activeAreaId) activate(areaId, undefined, order);
+          if (!valid || (!groups.length && data.some((group) => group?.channels?.length))) return false;
+          remember(areas, areaId, { ...existing, groups, groupsOrder: order }, 24);
+          activate(areaId, undefined, order);
           return true;
         }
         case '/im/session/v2/messageBefore': {
@@ -424,8 +449,7 @@
           if (previous && previous.areaId !== areaId) return false;
           const messages = new Map(previous?.messages.map((message) => [message.id, message]));
           for (const item of data.messages) {
-            // Oopz scopes history by the request; records can omit their area
-            // and channel. The view also checks the loaded channel list.
+            // Oopz scopes history by the request; the records can omit it.
             if (!validId(item?.messageId) || item.messageId === '0') continue;
             if (item.recall === true) {
               messages.delete(item.messageId);
@@ -441,7 +465,9 @@
           const latest = [...messages.values()]
             .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0)).slice(-150);
           remember(histories, channelId, { areaId, messages: latest }, 24);
-          if (!url.searchParams.get('messageId')) activate(areaId, channelId, order);
+          if (!areas.has(areaId)) remember(areas, areaId, {}, 24);
+          const firstObservedPage = !activeChannelId && (!activeAreaId || !activeOrder || activeAreaId === areaId);
+          if (!url.searchParams.get('messageId') || firstObservedPage) activate(areaId, channelId, order);
           return true;
         }
         case '/client/v1/person/v1/personInfos': {
@@ -460,6 +486,7 @@
 
     return {
       areas,
+      subscriptions,
       histories,
       people,
       consume,
@@ -467,11 +494,13 @@
       get activeChannelId() { return activeChannelId; },
       clear(order) {
         areas.clear();
+        subscriptions.clear();
         histories.clear();
         people.clear();
         activeAreaId = undefined;
         activeChannelId = undefined;
-        activeOrder = clearedAt = order;
+        activeOrder = 0;
+        clearedAt = order;
       },
     };
   }
@@ -487,7 +516,7 @@
       </header>
       <main aria-labelledby="oopa-reader-title">
         <section id="oopa-reader-channels">
-          <select id="oopa-reader-area" aria-label="选择最近打开的域" hidden></select>
+          <select id="oopa-reader-area" aria-label="选择域" hidden></select>
           <div id="oopa-reader-channel-list"></div>
         </section>
         <section id="oopa-reader-messages" hidden></section>
@@ -512,14 +541,17 @@
     let areaId;
     let channelId;
     let panel = 'channels';
+    let followNative = true;
     let renderedHistory;
     let scheduled = 0;
 
     nativeButton.addEventListener('click', () => {
-      const currentChat = panel === 'messages' && channelId && channelId === reader.activeChannelId;
+      const currentChat = panel === 'messages' && areaId === reader.activeAreaId &&
+        channelId && channelId === reader.activeChannelId;
       openNative(!reader.activeAreaId || currentChat ? 'content' : 'list');
     });
     areaSelect.addEventListener('change', () => {
+      followNative = false;
       areaId = areaSelect.value;
       channelId = undefined;
       render();
@@ -527,14 +559,33 @@
     for (const tab of tabs) {
       tab.addEventListener('click', () => {
         panel = tab.dataset.readerTab;
-        if (panel === 'messages' && !channelId && areaId === reader.activeAreaId) {
-          channelId = reader.activeChannelId;
+        if (panel === 'messages' && !channelId) {
+          const recent = recentHistoryChannel();
+          if (recent) {
+            selectChannel(recent);
+            return;
+          }
         }
         render();
       });
     }
 
-    function status(target, label, action, nativeView) {
+    function recentHistoryChannel() {
+      let recent;
+      for (const [id, history] of reader.histories) {
+        if (history.areaId === areaId) recent = id;
+      }
+      return recent;
+    }
+
+    function selectChannel(id) {
+      followNative = false;
+      channelId = id;
+      panel = 'messages';
+      render();
+    }
+
+    function status(target, label, action, onClick) {
       const block = document.createElement('div');
       block.className = 'oopa-reader-status';
       const message = document.createElement('p');
@@ -542,21 +593,29 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = action;
-      button.addEventListener('click', () => openNative(nativeView));
+      button.addEventListener('click', onClick);
       block.append(message, button);
       target.append(block);
     }
 
-    function renderChannels(area) {
-      areaSelect.hidden = reader.areas.size < 2;
+    function renderChannels(area, choices) {
+      areaSelect.hidden = choices.size < 2;
       areaSelect.replaceChildren();
-      for (const [id, available] of reader.areas) {
-        areaSelect.add(new Option(available.name || '域', id, false, id === areaId));
+      for (const [id, name] of choices) {
+        areaSelect.add(new Option(name, id, false, id === areaId));
       }
       channelList.replaceChildren();
 
       if (!area?.groups?.length) {
-        status(channelList, '在 Oopz 打开任意域，频道就会显示在这里。', '打开 Oopz 域列表', 'list');
+        const availableHistory = recentHistoryChannel();
+        if (availableHistory) {
+          status(channelList, '暂未收到频道列表，可以先查看已加载的消息。',
+            '查看消息', () => selectChannel(availableHistory));
+        } else {
+          const label = area?.groups ? 'Oopz 返回的频道列表为空。' :
+            '暂未收到频道列表。可以回到 Oopz，切换到一个文字频道后再试。';
+          status(channelList, label, '打开 Oopz 域列表', () => openNative('list'));
+        }
         return;
       }
       for (const group of area.groups) {
@@ -575,33 +634,30 @@
           const label = document.createElement('span');
           label.textContent = channel.name;
           button.append(symbol, label);
-          button.addEventListener('click', () => {
-            channelId = channel.id;
-            panel = 'messages';
-            render();
-          });
+          button.addEventListener('click', () => selectChannel(channel.id));
           channelList.append(button);
         }
       }
     }
 
-    function renderMessages(channel) {
-      const history = reader.histories.get(channelId);
+    function renderMessages(channel, history) {
       const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 48;
       const jumpToLatest = renderedHistory !== channelId || nearBottom;
       renderedHistory = channelId;
       messages.replaceChildren();
 
       if (channel?.type === 'VOICE') {
-        status(messages, '打开 Oopz 的频道列表，即可进入这个语音频道。', '去 Oopz 加入语音', 'list');
+        status(messages, '打开 Oopz 的频道列表，即可进入这个语音频道。',
+          '去 Oopz 加入语音', () => openNative('list'));
         return;
       }
-      if (!channel || !history || history.areaId !== areaId) {
-        status(messages, '在 Oopz 打开文字频道后，这里会显示它加载的消息。', '去 Oopz 选择频道', 'list');
+      if (!history) {
+        status(messages, '暂未收到消息记录。可以回到 Oopz，切换到一个文字频道后再试。',
+          '去 Oopz 选择频道', () => openNative('list'));
         return;
       }
       if (!history.messages.length) {
-        status(messages, 'Oopz 这次加载的记录里没有消息。', '查看 Oopz 频道', 'content');
+        status(messages, 'Oopz 这次加载的记录里没有消息。', '查看 Oopz 频道', () => openNative('content'));
         return;
       }
 
@@ -627,23 +683,37 @@
 
     function render() {
       if (element.hidden) return;
-      areaId = reader.areas.has(areaId) ? areaId : reader.activeAreaId;
+      const choices = new Map(reader.subscriptions);
+      for (const [id, area] of reader.areas) {
+        if (area.name || !choices.has(id)) choices.set(id, area.name || '域');
+      }
+      if (followNative && reader.activeAreaId &&
+          (areaId !== reader.activeAreaId || channelId !== reader.activeChannelId)) {
+        areaId = reader.activeAreaId;
+        channelId = reader.activeChannelId;
+        panel = channelId ? 'messages' : 'channels';
+      }
+      if (!choices.has(areaId) && (!areaId || areaId !== reader.activeAreaId)) {
+        areaId = choices.keys().next().value;
+        channelId = undefined;
+      }
       const area = reader.areas.get(areaId);
       const channel = area?.groups?.flatMap((group) => group.channels).find((item) => item.id === channelId);
+      const cachedHistory = reader.histories.get(channelId);
+      const history = cachedHistory?.areaId === areaId ? cachedHistory : undefined;
       const reading = panel === 'messages';
-      title.textContent = reading ? (channel?.name || '消息') : '频道';
-      const loaded = reading && channel && reader.histories.get(channelId)?.areaId === areaId;
-      const context = [area?.name, loaded ? '已加载的消息' : '']
+      title.textContent = reading ? (channel?.name || (history ? '文字频道' : '消息')) : '频道';
+      const context = [area?.name || reader.subscriptions.get(areaId), reading && history ? '已加载的消息' : '']
         .filter(Boolean).join(' · ');
       caption.textContent = context;
       caption.hidden = !context;
       channels.hidden = reading;
       messages.hidden = !reading;
       for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.readerTab === panel));
-      if (reading) renderMessages(channel);
+      if (reading) renderMessages(channel, history);
       else {
         renderedHistory = undefined;
-        renderChannels(area);
+        renderChannels(area, choices);
       }
     }
 
@@ -659,9 +729,10 @@
     return {
       element,
       show() {
-        areaId = reader.activeAreaId;
-        channelId = reader.activeChannelId;
-        panel = channelId ? 'messages' : 'channels';
+        followNative = true;
+        areaId = undefined;
+        channelId = undefined;
+        panel = 'channels';
         element.hidden = false;
         render();
       },
