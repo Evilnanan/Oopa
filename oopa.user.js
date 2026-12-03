@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Oopa · Oopz 网页精简版
 // @namespace    https://github.com/Evilnanan/Oopa
-// @version      0.1.0
+// @version      0.1.1
 // @description  给 Oopz 网页端加上手机视图，精简广告和发现推广。
 // @match        https://web.oopz.cn/*
 // @run-at       document-start
@@ -15,7 +15,11 @@
 (() => {
   'use strict';
 
-  if (new URLSearchParams(location.search).get('oopa') === 'off') return;
+  if (new URLSearchParams(location.search).get('oopa') === 'off') {
+    if (document.body) addResumeButton();
+    else document.addEventListener('DOMContentLoaded', addResumeButton, { once: true });
+    return;
+  }
 
   const filters = new Map([
     ['/advertisement/v2/list', (data) => {
@@ -217,6 +221,41 @@
     style.id = 'oopa-style';
     style.textContent = stylesheet;
     document.head.append(style);
+  }
+
+  function addResumeButton() {
+    if (document.getElementById('oopa-resume')) return;
+
+    const button = document.createElement('button');
+    button.id = 'oopa-resume';
+    button.type = 'button';
+    button.textContent = '恢复 Oopa';
+    Object.assign(button.style, {
+      position: 'fixed',
+      right: 'max(12px, env(safe-area-inset-right))',
+      bottom: 'calc(60px + env(safe-area-inset-bottom))',
+      zIndex: '1000',
+      minHeight: '44px',
+      padding: '0 12px',
+      border: '1px solid #566680',
+      borderRadius: '18px',
+      background: '#232d40',
+      color: '#fff',
+      font: '14px system-ui, sans-serif',
+      cursor: 'pointer',
+      touchAction: 'manipulation',
+    });
+    button.addEventListener('click', () => {
+      const url = new URL(location.href);
+      if (url.searchParams.get('oopa') === 'off') {
+        url.searchParams.delete('oopa');
+        location.replace(url.href);
+      } else {
+        // Oopz may have updated its route while viewing the original layout.
+        location.reload();
+      }
+    });
+    document.body.append(button);
   }
 
   function onAssigned(object, key, callback) {
